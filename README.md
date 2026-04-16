@@ -83,6 +83,27 @@ set MASTER_PORT=29500
 python main.py
 ```
 
+## Synchronous Parameter Server + Worker
+This project also includes a simple synchronous parameter-server workflow for LAN training.
+
+- `parameter_server.py` waits for a configured number of workers to connect
+- It verifies and waits for manual permission before starting training
+- `worker.py` is a single worker file that can be launched on each machine
+- After every epoch, workers send their local weights and metrics to the server
+- The server averages weights and then broadcasts synchronized parameters back to all workers
+
+### Example usage
+```bash
+# Start the parameter server on the host machine
+python parameter_server.py --num_workers 2 --host 0.0.0.0 --port 29500 --epochs 10
+
+# On worker machine 0
+python worker.py --rank 0 --num_workers 2 --host 192.168.1.100 --port 29500
+
+# On worker machine 1
+python worker.py --rank 1 --num_workers 2 --host 192.168.1.100 --port 29500
+```
+
 ## Key Changes from RPC to DDP
 
 1. **No Parameter Server**: DDP automatically synchronizes gradients across processes
