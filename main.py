@@ -77,7 +77,7 @@ def train(rank, world_size):
     model = DDP(model, device_ids=[rank] if torch.cuda.is_available() else None)
 
     # Create optimizer
-    optimizer = optim.SGD(model.parameters(), lr=0.01)
+    optimizer = optim.SGD(model.parameters(), lr=0.01) # learning rate 
     criterion = nn.CrossEntropyLoss()
 
     # Create dataset and distributed sampler
@@ -94,7 +94,7 @@ def train(rank, world_size):
     accuracies_list = []
 
     # Training loop
-    for epoch in range(400):
+    for epoch in range(50):
         sampler.set_epoch(epoch)  # Important for shuffling in distributed training
 
         total_loss = 0.0

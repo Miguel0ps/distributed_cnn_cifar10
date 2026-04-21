@@ -70,6 +70,7 @@ run_ddp.bat 4 192.168.1.100 29500
 #### Manual Environment Variables
 ```bash
 # Terminal 1
+set RANK=0
 set WORLD_SIZE=2
 set MASTER_ADDR=127.0.0.1
 set MASTER_PORT=29500
