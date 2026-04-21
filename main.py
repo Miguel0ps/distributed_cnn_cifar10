@@ -94,7 +94,7 @@ def train(rank, world_size):
     accuracies_list = []
 
     # Training loop
-    for epoch in range(50):
+    for epoch in range(400):
         sampler.set_epoch(epoch)  # Important for shuffling in distributed training
 
         total_loss = 0.0
