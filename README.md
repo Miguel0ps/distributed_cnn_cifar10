@@ -84,14 +84,23 @@ set MASTER_PORT=29500
 python main.py
 ```
 
-## Synchronous Parameter Server + Worker
-This project also includes a simple synchronous parameter-server workflow for LAN training.
+## Asynchronous Parameter Server + Worker
+This project includes an asynchronous parameter-server workflow for LAN training with timing tracking.
 
 - `parameter_server.py` waits for a configured number of workers to connect
 - It verifies and waits for manual permission before starting training
 - `worker.py` is a single worker file that can be launched on each machine
-- After every epoch, workers send their local weights and metrics to the server
-- The server averages weights and then broadcasts synchronized parameters back to all workers
+- Workers train asynchronously without waiting for other workers to complete epochs
+- Workers send their local weights and metrics to the server after each epoch
+- The server immediately updates the global model with received weights
+- Workers can pull updated global weights at any time during training
+- Comprehensive timing tracking for each epoch and total training time per worker
+
+### Features
+- **Asynchronous Training**: Workers don't wait for synchronization, improving resource utilization
+- **Real-time Weight Updates**: Global model updates immediately when receiving worker weights
+- **Timing Analytics**: Tracks per-epoch timing and total training time for each worker
+- **Enhanced Logging**: CSV output includes worker rank, epoch time, and individual metrics
 
 ### Example usage
 ```bash
@@ -104,6 +113,16 @@ python worker.py --rank 0 --num_workers 2 --host 192.168.1.100 --port 29500
 # On worker machine 1
 python worker.py --rank 1 --num_workers 2 --host 192.168.1.100 --port 29500
 ```
+
+### Output Files
+- **`training_log.csv`**: Contains columns: `epoch`, `worker_rank`, `loss`, `accuracy`, `epoch_time`
+- Console output shows real-time timing information for each worker
+
+### Timing Information
+The system tracks:
+- **Per-epoch timing**: How long each worker takes to complete each epoch
+- **Total training time**: Overall duration for each worker to complete all epochs
+- **Average epoch time**: Statistical summary of training performance
 
 ## Key Changes from RPC to DDP
 

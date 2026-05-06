@@ -7,6 +7,7 @@ import pickle
 import pandas as pd
 import torch
 from model import SimpleCNN
+import time
 
 HEADER_SIZE = 8
 
@@ -61,12 +62,12 @@ class ParameterServer:
         self.ready_workers = set()
         self.client_sockets = {}
         self.send_locks = {}
-        self.weights_buffer = {}
-        self.metrics_buffer = {}
         self.lock = threading.Lock()
         self.ready_event = threading.Event()
-        self.weights_event = threading.Event()
         self.sock = None
+        self.worker_times = {}  # Track timing per worker
+        self.completed_workers = set()
+        self.training_start_time = None
 
     def start(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -82,7 +83,9 @@ class ParameterServer:
 
         self.ready_event.wait()
         print("All workers connected.")
-        input("Press ENTER to start synchronous training...")
+        input("Press ENTER to start asynchronous training...")
+
+        self.training_start_time = time.time()
 
         config = {
             "num_workers": self.num_workers,
@@ -94,19 +97,14 @@ class ParameterServer:
 
         self.broadcast({"type": "START", "config": config, "weights": state_dict_to_cpu(self.model.state_dict())})
 
-        for epoch in range(1, self.epochs + 1):
-            self.wait_for_epoch_weights(epoch)
-            self.aggregate_weights(epoch)
-            self.broadcast(
-                {
-                    "type": "UPDATE",
-                    "weights": state_dict_to_cpu(self.model.state_dict()),
-                    "epoch": epoch,
-                    "metrics": self.average_metrics(),
-                }
-            )
+        # Wait for all workers to complete
+        while len(self.completed_workers) < self.num_workers:
+            time.sleep(1)  # Check every second
 
-        self.broadcast({"type": "STOP"})
+        training_end_time = time.time()
+        total_training_time = training_end_time - self.training_start_time
+
+        print(f"All workers completed. Total training time: {total_training_time:.2f}s")
         self.save_csv()
         print("Training complete. Saved training_log.csv.")
 
@@ -142,48 +140,61 @@ class ParameterServer:
                     break
                 if message.get("type") == "WEIGHTS":
                     self.receive_weights(rank, message)
+                    # Send updated global weights back to worker
+                    try:
+                        with self.send_locks[rank]:
+                            send_msg(client_sock, {
+                                "type": "UPDATE",
+                                "weights": state_dict_to_cpu(self.model.state_dict())
+                            })
+                    except Exception as exc:
+                        print(f"Failed to send update to worker {rank}: {exc}")
                 elif message.get("type") == "DONE":
-                    print(f"Worker {rank} finished.")
+                    self.handle_worker_completion(rank, message)
                     break
         finally:
             client_sock.close()
 
     def receive_weights(self, rank, message):
         with self.lock:
-            self.weights_buffer[rank] = message["weights"]
-            self.metrics_buffer[rank] = {
-                "loss": float(message.get("loss", 0.0)),
-                "accuracy": float(message.get("accuracy", 0.0)),
-            }
-            if len(self.weights_buffer) == self.num_workers:
-                self.weights_event.set()
+            # Immediately update the global model with the new weights
+            current_weights = state_dict_to_cpu(self.model.state_dict())
+            new_weights = message["weights"]
 
-    def wait_for_epoch_weights(self, epoch):
-        self.weights_event = threading.Event()
-        print(f"Waiting for weights from all workers for epoch {epoch}...")
-        self.weights_event.wait()
+            # Simple averaging with current global weights and new worker weights
+            updated_weights = {}
+            for key in current_weights.keys():
+                updated_weights[key] = (current_weights[key] + torch.tensor(new_weights[key])) / 2.0
 
-    def aggregate_weights(self, epoch):
-        with self.lock:
-            gathered = [self.weights_buffer[rank] for rank in sorted(self.weights_buffer.keys())]
-            averaged = average_state_dicts(gathered)
-            self.model.load_state_dict(averaged)
-            metrics = self.average_metrics()
-            self.history.append([epoch, metrics["loss"], metrics["accuracy"]])
-            self.weights_buffer.clear()
-            self.metrics_buffer.clear()
+            self.model.load_state_dict(updated_weights)
+
+            epoch = message.get("epoch", 0)
+            loss = float(message.get("loss", 0.0))
+            accuracy = float(message.get("accuracy", 0.0))
+            epoch_time = float(message.get("epoch_time", 0.0))
+
+            # Store timing information
+            if rank not in self.worker_times:
+                self.worker_times[rank] = []
+            self.worker_times[rank].append(epoch_time)
+
+            self.history.append([epoch, rank, loss, accuracy, epoch_time])
 
             print(
-                f"Epoch {epoch} synchronized: avg_loss={metrics['loss']:.4f}, avg_acc={metrics['accuracy']:.4f}"
+                f"Received weights from worker {rank} epoch {epoch}: loss={loss:.4f}, acc={accuracy:.4f}, time={epoch_time:.2f}s"
             )
 
-    def average_metrics(self):
-        losses = [m["loss"] for m in self.metrics_buffer.values()]
-        accuracies = [m["accuracy"] for m in self.metrics_buffer.values()]
-        return {
-            "loss": sum(losses) / len(losses) if losses else 0.0,
-            "accuracy": sum(accuracies) / len(accuracies) if accuracies else 0.0,
-        }
+    def handle_worker_completion(self, rank, message):
+        with self.lock:
+            self.completed_workers.add(rank)
+            epoch_times = message.get("epoch_times", [])
+            total_training_time = float(message.get("total_training_time", 0.0))
+
+            print(f"Worker {rank} completed training:")
+            print(f"  Total time: {total_training_time:.2f}s")
+            print(f"  Epoch times: {['.2f' for t in epoch_times]}")
+            if epoch_times:
+                print(f"  Average epoch time: {sum(epoch_times)/len(epoch_times):.2f}s")
 
     def broadcast(self, message):
         for rank, sock in list(self.client_sockets.items()):
@@ -194,7 +205,7 @@ class ParameterServer:
                 print(f"Failed to send message to worker {rank}: {exc}")
 
     def save_csv(self):
-        df_new = pd.DataFrame(self.history, columns=["epoch", "loss", "accuracy"])
+        df_new = pd.DataFrame(self.history, columns=["epoch", "worker_rank", "loss", "accuracy", "epoch_time"])
         file_path = "training_log.csv"
 
         if os.path.exists(file_path):
@@ -207,7 +218,7 @@ class ParameterServer:
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Synchronous parameter server for CIFAR-10 training")
+    parser = argparse.ArgumentParser(description="Asynchronous parameter server for CIFAR-10 training")
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=29500)

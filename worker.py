@@ -8,6 +8,7 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, SubsetRandomSampler
 from torchvision import transforms, datasets
 from model import SimpleCNN
+import time
 
 HEADER_SIZE = 8
 
@@ -79,7 +80,7 @@ def train_epoch(model, device, loader, optimizer, criterion):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="LAN-friendly worker for CIFAR-10 synchronous training")
+    parser = argparse.ArgumentParser(description="LAN-friendly worker for asynchronous CIFAR-10 training")
     parser.add_argument("--rank", type=int, required=True)
     parser.add_argument("--num_workers", type=int, required=True)
     parser.add_argument("--host", type=str, default="127.0.0.1")
@@ -108,12 +109,23 @@ def main():
     criterion = nn.CrossEntropyLoss()
     loader = create_loader(config["data_dir"], args.rank, args.num_workers, config["batch_size"])
 
-    print(f"Worker {args.rank} starting training for {config['epochs']} epochs")
+    print(f"Worker {args.rank} starting asynchronous training for {config['epochs']} epochs")
+
+    epoch_times = []
+    training_start_time = time.time()
 
     for epoch in range(1, config["epochs"] + 1):
-        loss, accuracy = train_epoch(model, device, loader, optimizer, criterion)
-        print(f"Worker {args.rank} epoch {epoch}: loss={loss:.4f}, accuracy={accuracy:.4f}")
+        epoch_start_time = time.time()
 
+        loss, accuracy = train_epoch(model, device, loader, optimizer, criterion)
+
+        epoch_end_time = time.time()
+        epoch_duration = epoch_end_time - epoch_start_time
+        epoch_times.append(epoch_duration)
+
+        print(f"Worker {args.rank} epoch {epoch}: loss={loss:.4f}, accuracy={accuracy:.4f}, time={epoch_duration:.2f}s")
+
+        # Send weights to server (asynchronous - don't wait for response)
         send_msg(
             sock,
             {
@@ -123,26 +135,36 @@ def main():
                 "weights": state_dict_to_cpu(model.state_dict()),
                 "loss": loss,
                 "accuracy": accuracy,
+                "epoch_time": epoch_duration,
             },
         )
 
-        update = recv_msg(sock)
-        if update is None:
-            raise RuntimeError("Lost connection to parameter server")
+        # Try to receive updated weights from server (non-blocking)
+        try:
+            sock.settimeout(0.1)  # Short timeout to check for updates
+            update = recv_msg(sock)
+            if update and update.get("type") == "UPDATE":
+                model.load_state_dict(update["weights"])
+                print(f"Worker {args.rank} loaded updated weights for epoch {epoch}")
+        except socket.timeout:
+            # No update available, continue with current weights
+            pass
+        finally:
+            sock.settimeout(None)  # Reset to blocking mode
 
-        if update.get("type") == "UPDATE":
-            model.load_state_dict(update["weights"])
-            print(f"Worker {args.rank} loaded synchronized weights for epoch {epoch}")
-            continue
-        elif update.get("type") == "STOP":
-            print(f"Worker {args.rank} received stop signal from server")
-            break
-        else:
-            raise RuntimeError(f"Unexpected server message: {update}")
+    training_end_time = time.time()
+    total_training_time = training_end_time - training_start_time
 
-    send_msg(sock, {"type": "DONE", "rank": args.rank})
+    # Send completion message with timing information
+    send_msg(sock, {
+        "type": "DONE",
+        "rank": args.rank,
+        "epoch_times": epoch_times,
+        "total_training_time": total_training_time
+    })
+
     sock.close()
-    print(f"Worker {args.rank} finished training and disconnected.")
+    print(f"Worker {args.rank} finished training in {total_training_time:.2f}s and disconnected.")
 
 
 if __name__ == "__main__":
